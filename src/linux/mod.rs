@@ -781,32 +781,53 @@ impl LinuxPackageReadout {
     /// Returns the number of installed packages for systems
     /// that utilize `rpm` as their package manager.
     fn count_rpm() -> Option<usize> {
-        // Return the number of installed packages using sqlite (~1ms)
-        // as directly calling rpm or dnf is too expensive (~500ms)
-        let count_sqlite = 'sqlite: {
-            let db = "/var/lib/rpm/rpmdb.sqlite";
-            if !Path::new(db).is_file() {
-                break 'sqlite None;
+        // sqlite (~1ms). Calling rpm or dnf is much slower (~500ms), and librpm
+        // writes the failure to stderr when the database is not writable.
+        let db = "/var/lib/rpm/rpmdb.sqlite";
+        if Path::new(db).is_file() {
+            // Some(0) is a successful read of an empty database (rpm tools
+            // installed, but no rpm packages). Do not call librpm in that case.
+            if let Some(count) = Self::count_rpm_sqlite(db) {
+                return (count > 0).then_some(count);
             }
+        }
 
-            let connection = sqlite::open(db);
-            if let Ok(con) = connection {
-                let statement = con.prepare("SELECT COUNT(*) FROM Installtid");
-                if let Ok(mut s) = statement {
-                    if s.next().is_ok() {
-                        break 'sqlite match s.read::<Option<i64>, _>(0) {
-                            Ok(Some(count)) => Some(count as usize),
-                            _ => None,
-                        };
-                    }
-                }
-            }
+        // No sqlite database. librpm would try to create one, and it prints
+        // to stderr when /var/lib/rpm is not writable. Only call it for the
+        // bdb (`Packages`) and ndb (`Packages.db`) backends.
+        let has_legacy = ["/var/lib/rpm/Packages", "/var/lib/rpm/Packages.db"]
+            .iter()
+            .any(|path| Path::new(path).is_file());
+        if !has_legacy {
+            return None;
+        }
 
-            None
-        };
+        unsafe { rpm_pkg_count::count() }
+            .map(|count| count as usize)
+            .filter(|&count| count > 0)
+    }
 
-        // If counting with sqlite failed, try using librpm instead
-        count_sqlite.or_else(|| unsafe { rpm_pkg_count::count() }.map(|count| count as usize))
+    /// `Some(0)` means the database was read and contains no packages.
+    /// `None` means it is missing or the query failed.
+    fn count_rpm_sqlite(db: &str) -> Option<usize> {
+        // rpmdb.sqlite is mode 0644 in a root-owned directory. sqlite::open
+        // tries to create a WAL sidecar and fails with "attempt to write a
+        // readonly database", after which the librpm fallback prints that
+        // error. immutable=1 skips locking and sidecars, as in count_nix.
+        let connection = sqlite::Connection::open_with_flags(
+            format!("file:{db}?immutable=1"),
+            sqlite::OpenFlags::new().with_read_only().with_uri(),
+        )
+        .ok()?;
+
+        let mut statement = connection.prepare("SELECT COUNT(*) FROM Installtid").ok()?;
+        if statement.next().is_err() {
+            return None;
+        }
+        match statement.read::<Option<i64>, _>(0) {
+            Ok(Some(count)) => Some(count as usize),
+            _ => None,
+        }
     }
 
     /// Returns the number of installed packages for systems
@@ -1022,5 +1043,88 @@ impl LinuxPackageReadout {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod rpm_count {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    /// WAL database in a directory the current user cannot write to.
+    /// That is the layout of `/var/lib/rpm` for a non-root reader.
+    struct RpmDb {
+        dir: PathBuf,
+    }
+
+    impl RpmDb {
+        fn create(rows: usize) -> Self {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("libmacchina-rpm-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let db = dir.join("rpmdb.sqlite");
+            {
+                let connection = sqlite::open(&db).unwrap();
+                connection
+                    .execute("CREATE TABLE Installtid (hnum INTEGER)")
+                    .unwrap();
+                for hnum in 0..rows {
+                    connection
+                        .execute(format!("INSERT INTO Installtid (hnum) VALUES ({hnum})"))
+                        .unwrap();
+                }
+                connection.execute("PRAGMA journal_mode=WAL").unwrap();
+                connection
+                    .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    .unwrap();
+            }
+            for suffix in ["-wal", "-shm"] {
+                let _ = fs::remove_file(dir.join(format!("rpmdb.sqlite{suffix}")));
+            }
+            let mut perms = fs::metadata(&dir).unwrap().permissions();
+            perms.set_mode(0o555);
+            fs::set_permissions(&dir, perms).unwrap();
+            RpmDb { dir }
+        }
+
+        fn path(&self) -> String {
+            self.dir.join("rpmdb.sqlite").to_str().unwrap().to_owned()
+        }
+    }
+
+    impl Drop for RpmDb {
+        fn drop(&mut self) {
+            if let Ok(meta) = fs::metadata(&self.dir) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = fs::set_permissions(&self.dir, perms);
+            }
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn reads_wal_database_without_write_access() {
+        let db = RpmDb::create(2);
+        assert_eq!(LinuxPackageReadout::count_rpm_sqlite(&db.path()), Some(2));
+    }
+
+    #[test]
+    fn empty_database_is_a_successful_zero() {
+        let db = RpmDb::create(0);
+        assert_eq!(LinuxPackageReadout::count_rpm_sqlite(&db.path()), Some(0));
+    }
+
+    #[test]
+    fn missing_database_is_unread() {
+        assert_eq!(
+            LinuxPackageReadout::count_rpm_sqlite("/no/such/libmacchina/rpmdb.sqlite"),
+            None
+        );
     }
 }
