@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Read the RPM sqlite database without creating a WAL file, and do not
+  call librpm when no database exists. Both paths printed a
+  readonly-database error on systems that have the rpm tools but do not use rpm
+
 ## `8.1.0`
 
 Adrian Groh:
